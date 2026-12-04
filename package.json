@@ -1,6 +1,6 @@
 {
   "name": "dsh-maw",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "Multi-Agent Workspace：maw 看板、依赖拓扑与 MAW 模式；自带 maw 运行时安装。",
