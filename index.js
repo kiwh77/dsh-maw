@@ -16,7 +16,7 @@ import { loadBoard, loadProjects, filterTasks, taskDetail, dependencyView, resol
 import { normalizePlan, renderBlueprint, blueprintPath, TASK_ID_PATTERN } from './lib/blueprint.js'
 import { normalizeModelGroups, resolveTaskModel } from './lib/model-routing.js'
 import { detectMaw, installMaw, installMawWithGo, latestReleaseTag, versionStatus } from './lib/maw-install.js'
-import { launchPrompt, launchState, runningInProject, normalizePath } from './lib/launch.js'
+import { launchPrompt, launchState, runningInProject, normalizePath, canonicalPath, workspaceForPath } from './lib/launch.js'
 import { runPreview, PREVIEW_ACTIONS } from './lib/preview.js'
 
 export const name = 'dsh-maw'
@@ -165,19 +165,23 @@ export async function resolveSessionProject(sessionId, projects, matchByCwd, rea
  * 里开的会话会看不到 `repo` 的队列。取最长的匹配路径，避免 `repo` 与
  * `repo/sub` 同时登记时认错。
  *
+ * 两边都过 {@link canonicalPath}：按工作区启动的会话，cwd 是 DSH 归一后的真实
+ * 路径，而 maw 工程表里是用户当初填的原始写法，符号链接会让同一目录看起来是
+ * 两个路径 —— 只比字符串会把这个会话判成「不在任何工程里」。
+ *
  * @param {string} cwd
  * @param {Array<{id: string, path: string}>} projects
  * @returns {{id: string, path: string}|null}
  */
 export function matchProjectByCwd(cwd, projects) {
-  const target = normalizePath(cwd)
+  const target = canonicalPath(cwd)
   if (target === '' || !Array.isArray(projects)) return null
   let best = null
   for (const project of projects) {
-    const path = normalizePath(project?.path)
+    const path = canonicalPath(project?.path)
     if (path === '' || typeof project?.id !== 'string' || project.id === '') continue
     if (target === path || target.startsWith(`${path}/`)) {
-      if (best === null || path.length > normalizePath(best.path).length) best = project
+      if (best === null || path.length > canonicalPath(best.path).length) best = project
     }
   }
   return best
@@ -635,6 +639,49 @@ export function apply(ctx, rawConfig) {
   const launching = new Set()
 
   /**
+   * 取工程目录对应的 DSH 工作区，没有就登记一个。
+   *
+   * 为什么必须走工作区：侧栏按「工作区自己记的 sessionIds」分组，而
+   * `sessionController.create` 只有拿到 `workspaceId` 时才会把新会话挂进去。
+   * 以前这里只传 `cwd`，会话就永远没有归属，落进「未分组」——目录对不对
+   * 都一样。所以先保证工作区存在，再按 id 建会话。
+   *
+   * 工作区路径由 DSH 侧 realpath 归一，同一目录重复调用返回同一条记录，
+   * 不会重复登记。目录已被删等情况下拿不到工作区，返回 undefined，让调用方
+   * 退回按目录建会话（至少能跑起来，只是会出现在「未分组」）。
+   *
+   * @param {string} projectPath 工程目录
+   * @param {string} projectName 工程名，用作新建工作区的标题
+   * @returns {Promise<{id: string, path: string} | undefined>}
+   */
+  const ensureWorkspaceOf = async (projectPath, projectName) => {
+    let registry
+    try {
+      registry = ctx.get('workspaceRegistry')
+    } catch {
+      return undefined
+    }
+    if (registry === undefined || typeof registry.create !== 'function') return undefined
+    try {
+      // 先看已有登记：maw 工程目录多数已经作为工作区存在，不该再建一条。
+      const existing = workspaceForPath(
+        typeof registry.list === 'function' ? registry.list() : [],
+        projectPath,
+      )
+      if (existing !== undefined) return existing
+      const title = projectName === '' ? undefined : projectName
+      const created = await registry.create(projectPath, title)
+      const id = String(created?.id ?? '')
+      if (id === '') return undefined
+      return { id, path: String(created?.path ?? canonicalPath(projectPath)) }
+    } catch (error) {
+      // 建不出来不是致命错误：退到 cwd 建会话，把原因留在日志里。
+      ctx.logger?.('dsh-maw')?.warn?.(`无法为工程 ${projectPath} 准备工作区：${String(error?.message ?? error)}`)
+      return undefined
+    }
+  }
+
+  /**
    * 发起一次 MAW 模式会话，并把启动指令投进去。
    *
    * 走 Host 的 sessionController 而不是浏览器侧的 uiWorkspace.startSession：
@@ -644,27 +691,32 @@ export function apply(ctx, rawConfig) {
    * @param {string} projectId 工程 id，写进启动指令用来限定工具取数范围
    * @param {string} [projectName] 工程名，写进启动指令便于模型复述
    * @param {AbortSignal} [signal]
-   * @returns {Promise<{ok: boolean, sessionId: string, error: string}>}
+   * @returns {Promise<{ok: boolean, sessionId: string, workspaceId: string, error: string}>}
    */
   const startMawSession = async (projectPath, projectId, projectName, signal) => {
     const controller = ctx.get('sessionController')
     if (controller === undefined || typeof controller.create !== 'function') {
-      return { ok: false, sessionId: '', error: '会话服务不可用，无法启动' }
+      return { ok: false, sessionId: '', workspaceId: '', error: '会话服务不可用，无法启动' }
     }
     if (typeof controller.prompt !== 'function') {
-      return { ok: false, sessionId: '', error: '会话服务不支持投递指令' }
+      return { ok: false, sessionId: '', workspaceId: '', error: '会话服务不支持投递指令' }
     }
+
+    // 会话要落在工程自己的工作区里，否则侧栏只能把它放进「未分组」。
+    const workspace = await ensureWorkspaceOf(projectPath, projectName)
 
     let sessionId = ''
     try {
-      // cwd 而不是 workspaceId：maw 工程不一定登记成 DSH 工作区，
-      // 直接按目录建会话，免得为了启动先把目录登记进去。
-      const created = await controller.create({ cwd: projectPath, agentPreset: MAW_PRESET_ID })
+      // 有工作区就按 workspaceId 建：cwd 取工作区路径，并且会话会被挂进该工作区。
+      // 没有工作区时退回按目录建会话 —— 至少会话能跑，只是没有分组。
+      const created = await controller.create(workspace === undefined
+        ? { cwd: projectPath, agentPreset: MAW_PRESET_ID }
+        : { workspaceId: workspace.id, agentPreset: MAW_PRESET_ID })
       sessionId = String(created?.sessionId ?? '')
     } catch (error) {
-      return { ok: false, sessionId: '', error: `创建会话失败：${String(error?.message ?? error)}` }
+      return { ok: false, sessionId: '', workspaceId: '', error: `创建会话失败：${String(error?.message ?? error)}` }
     }
-    if (sessionId === '') return { ok: false, sessionId: '', error: '创建会话没有返回会话 id' }
+    if (sessionId === '') return { ok: false, sessionId: '', workspaceId: '', error: '创建会话没有返回会话 id' }
 
     try {
       // 第二个参数是取消信号，不是消息 source —— source 由 sessionController
@@ -678,9 +730,9 @@ export function apply(ctx, rawConfig) {
       }, signal ?? new AbortController().signal)
     } catch (error) {
       // 会话已经建好，只是指令没进去：把 id 一并返回，用户能在界面里看到并手动再发。
-      return { ok: false, sessionId, error: `投递启动指令失败：${String(error?.message ?? error)}` }
+      return { ok: false, sessionId, workspaceId: workspace?.id ?? '', error: `投递启动指令失败：${String(error?.message ?? error)}` }
     }
-    return { ok: true, sessionId, error: '' }
+    return { ok: true, sessionId, workspaceId: workspace?.id ?? '', error: '' }
   }
 
   /**
@@ -1469,6 +1521,8 @@ export function apply(ctx, rawConfig) {
       sendJson(response, result.ok ? 200 : 500, {
         ok: result.ok,
         sessionId: result.sessionId,
+        // 空串表示没拿到工作区、会话落进了「未分组」，界面可据此提示。
+        workspaceId: result.workspaceId,
         reason: '',
         error: result.error,
         // 会话刚建好时 agent 可能还没进 running，这里直接标成已占用，

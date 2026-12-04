@@ -9,13 +9,13 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdirSync, realpathSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { apply } from '../index.js'
 import { clearCache } from '../lib/maw-exec.js'
-import { launchPrompt, launchState, runningInProject, samePath } from '../lib/launch.js'
+import { canonicalPath, launchPrompt, launchState, runningInProject, samePath, workspaceForPath } from '../lib/launch.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE_MAW = join(HERE, 'fixtures', 'fake-maw.js')
@@ -50,6 +50,24 @@ test('samePath：尾部斜杠与空值都不误判', () => {
   assert.equal(samePath(undefined, '/a/b'), false)
 })
 
+test('samePath/canonicalPath：符号链接写法与真实路径视为同一目录', () => {
+  // /tmp 在 macOS 上是 /private/tmp 的符号链接，maw 工程路径常是前者，
+  // 而工作区记录存的是后者。
+  assert.equal(canonicalPath(PROJECT), realpathSync(PROJECT))
+  assert.equal(samePath(`${PROJECT}/`, canonicalPath(PROJECT)), true)
+  assert.equal(canonicalPath(''), '')
+})
+
+test('workspaceForPath：只认规范化路径完全相等，不做前缀包含', () => {
+  const workspace = { id: 'w1', path: canonicalPath(PROJECT) }
+  assert.equal(workspaceForPath([workspace], PROJECT)?.id, 'w1')
+  // 子目录不算成员：DSH 侧按完全相等判归属，这里不能给出会落进「未分组」的 id。
+  assert.equal(workspaceForPath([workspace], `${PROJECT}/sub`), undefined)
+  assert.equal(workspaceForPath([workspace], '/tmp/other'), undefined)
+  assert.equal(workspaceForPath([], PROJECT), undefined)
+  assert.equal(workspaceForPath(undefined, PROJECT), undefined)
+})
+
 test('runningInProject：只有「同工程 + MAW + running」三条同时成立才算在跑', () => {
   assert.equal(runningInProject([agent()], PROJECT, MAW).length, 1)
   // 别的工程
@@ -79,15 +97,40 @@ test('launchPrompt：带上工程路径，且不含未替换的占位符', () =>
   assert.doesNotMatch(text, /\{projectPath\}/u)
 })
 
-/** 最小的假 ctx：路由 + agents + sessionController。 */
-function makeCtx({ agents = [], onCreate, onPrompt } = {}) {
+/** 最小的假 ctx：路由 + agents + sessionController + workspaceRegistry。 */
+function makeCtx({ agents = [], onCreate, onPrompt, workspaces = [], registry = true } = {}) {
   const routes = new Map()
   const created = []
   const prompts = []
+  // 工作区记录用真实路径模拟 DSH 侧行为：create 走 realpath，同目录重复调用返回原记录。
+  const records = workspaces.map(workspace => ({
+    id: workspace.id,
+    path: realpathSync(workspace.path),
+    title: workspace.title ?? '',
+    sessionIds: [],
+  }))
+  const workspaceRegistry = {
+    records,
+    list() { return records },
+    async create(path, title) {
+      const canonical = realpathSync(path)
+      const hit = records.find(record => record.path === canonical)
+      if (hit !== undefined) return hit
+      const record = {
+        id: `ws-${records.length + 1}`,
+        path: canonical,
+        title: title ?? canonical.split('/').pop() ?? canonical,
+        sessionIds: [],
+      }
+      records.push(record)
+      return record
+    },
+  }
   return {
     routes,
     created,
     prompts,
+    records,
     ctx: {
       tools: { register() {} },
       webServer: {
@@ -104,6 +147,7 @@ function makeCtx({ agents = [], onCreate, onPrompt } = {}) {
       get(name) {
         if (name === 'workingDirectory') return { defaultDirectory: process.cwd() }
         if (name === 'agents') return { list: () => agents, rootOf: value => value }
+        if (name === 'workspaceRegistry') return registry ? workspaceRegistry : undefined
         if (name === 'sessionController') {
           return {
             async create(request) {
@@ -162,7 +206,7 @@ test('启动路由：有可开工题时建 MAW 会话并投递启动指令', asy
   chmodSync(FAKE_MAW, 0o755)
   clearCache()
 
-  const { ctx, routes, created, prompts } = makeCtx()
+  const { ctx, routes, created, prompts, records } = makeCtx()
   apply(ctx, { autoInstall: false, mawBinary: FAKE_MAW })
 
   const res = await call(routes.get('/dsh-maw/api/launch'), '/dsh-maw/api/launch', '?project=p1', 'POST')
@@ -173,7 +217,13 @@ test('启动路由：有可开工题时建 MAW 会话并投递启动指令', asy
   assert.equal(res.body.launch.canLaunch, false)
   assert.equal(created.length, 1)
   assert.equal(created[0].request.agentPreset, MAW)
-  assert.equal(created[0].request.cwd, PROJECT)
+  // 会话必须挂进工程自己的工作区；只传 cwd 会让它落进侧栏的「未分组」。
+  assert.equal(created[0].request.cwd, undefined, '不能只按 cwd 建会话')
+  assert.equal(created[0].request.workspaceId, 'ws-1')
+  assert.equal(res.body.workspaceId, 'ws-1')
+  assert.equal(records.length, 1, '未登记时按工程目录新建一条工作区')
+  assert.equal(records[0].path, realpathSync(PROJECT))
+  assert.equal(records[0].title, 'demo', '工作区标题取 maw 工程名')
   assert.equal(prompts.length, 1)
   const promptText = prompts[0].content[0].text
   assert.match(promptText, /\/tmp\/maw-project/u)
@@ -183,6 +233,43 @@ test('启动路由：有可开工题时建 MAW 会话并投递启动指令', asy
   assert.match(promptText, /project="p1"/u, promptText)
   assert.equal(prompts[0].mode, 'queue')
   assert.equal(typeof prompts[0].requestId, 'string')
+})
+
+test('启动路由：工程目录已是工作区时复用它，不重复登记', async () => {
+  process.env.FAKE_MAW_PROJECT = PROJECT
+  process.env.FAKE_MAW_TASKS = 'T-1'
+  chmodSync(FAKE_MAW, 0o755)
+  clearCache()
+
+  // 记录里存的是 realpath 后的路径，maw 给的是原始写法：两者必须认成同一目录。
+  const { ctx, routes, created, records } = makeCtx({
+    workspaces: [{ id: 'ws-existing', path: realpathSync(PROJECT), title: 'demo' }],
+  })
+  apply(ctx, { autoInstall: false, mawBinary: FAKE_MAW })
+
+  const res = await call(routes.get('/dsh-maw/api/launch'), '/dsh-maw/api/launch', '?project=p1', 'POST')
+  assert.equal(res.status, 200)
+  assert.equal(created.length, 1)
+  assert.equal(created[0].request.workspaceId, 'ws-existing')
+  assert.equal(records.length, 1, '已有工作区不该再建一条')
+})
+
+test('启动路由：工作区服务不可用时退回按目录建会话', async () => {
+  process.env.FAKE_MAW_PROJECT = PROJECT
+  process.env.FAKE_MAW_TASKS = 'T-1'
+  chmodSync(FAKE_MAW, 0o755)
+  clearCache()
+
+  const { ctx, routes, created } = makeCtx({ registry: false })
+  apply(ctx, { autoInstall: false, mawBinary: FAKE_MAW })
+
+  const res = await call(routes.get('/dsh-maw/api/launch'), '/dsh-maw/api/launch', '?project=p1', 'POST')
+  assert.equal(res.status, 200)
+  assert.equal(created.length, 1)
+  // 拿不到工作区时仍然要能启动，只是会话会出现在「未分组」。
+  assert.equal(created[0].request.cwd, PROJECT)
+  assert.equal(created[0].request.workspaceId, undefined)
+  assert.equal(res.body.workspaceId, '')
 })
 
 test('启动路由：没有可开工的题时 409，不建会话', async () => {

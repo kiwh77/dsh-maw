@@ -39,8 +39,10 @@ board · task list · task show · agents · project list · iteration list
 - **禁用条件**：已有 MAW 会话在执行 / 任务都在等依赖 / 工程还没有任务。
   - 执行中只是暂时状态：按钮旁不写文字，悬停时用原生 title 提示「任务执行中」（`disabled` 按钮在部分浏览器不派发悬停事件，所以套了一层带 title 的壳保证提示可见）。
   - 「没题可开工 / 工程没任务」是稳定状态，仍留在按钮旁写明，避免「按不动又不知道为什么」。
-- **点击后**：Host 用 `ctx.sessionController.create({ cwd, agentPreset: 'maw' })` 建会话，再 `prompt` 投一条启动指令，然后跳到该会话。
-- **防重**：`POST /launch` 在落库前重判一次可用性，并有按工程路径的启动中占位；同一工程连点只会开一个会话。
+- **点击后**：Host 先取工程目录对应的工作区（按 `realpath` 归一后完全相等才算命中，没有就按工程目录登记一个，标题取 maw 工程名），再用 `ctx.sessionController.create({ workspaceId, agentPreset: 'maw' })` 建会话，接着 `prompt` 投一条启动指令，最后跳到该会话。
+  - 为什么必须是 `workspaceId`：侧栏按「工作区自己记录的 `sessionIds`」分组，而 `session.create` 只有拿到 `workspaceId` 时才会把新会话 `attachSession` 进去。只传 `cwd` 时目录再对也没有归属，会话一律落「未分组」。
+  - 工作区拿不到（例如工程目录已被删）时退回按目录建会话：启动仍然成功，只是会话出现在「未分组」；响应里的 `workspaceId` 为空串可以区分这两种情况。
+- **防重**：`POST /launch` 在落库前重判一次可用性，并有按工程路径的启动中占位；同一工程连点只会开一个会话。判断「同一工程」用 `canonicalPath` 比较会话 cwd 与工程目录 —— 工作区 cwd 是真实路径、maw 里是原始写法，只比字符串会让按钮亮着而实际已在跑。
 
 ### 三个预览按钮
 

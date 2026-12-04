@@ -122,6 +122,8 @@ maw 可以在一台机器上登记多个工程，而 `maw board` 本身是**跨�
 
 **启动** 按钮用现有队列直接开一轮 MAW 执行：点下去会新建一个 MAW 模式的会话，把「按依赖顺序开工、只动自己 writeScope」的指令投进去，然后跳到那个会话。
 
+会话落在**工程自己的工作区**里，不落「未分组」：侧栏的分组只认工作区自己记录的会话，而 `sessionController.create` 只有拿到 `workspaceId` 时才会把新会话挂进去。所以启动时先按工程目录找已登记的工作区（路径按 `realpath` 归一后完全相等才算命中），没有就按工程目录登记一个（标题取 maw 工程名），再按 `workspaceId` 建会话。工作区拿不到（例如工程目录已被删）时退回按目录建会话，会话仍能跑，只是会出现在「未分组」。
+
 什么时候可点，由 Host 侧算好随看板下发（`data.launch`）：
 
 | 状态 | 按钮 | 说明文案 |
@@ -133,7 +135,7 @@ maw 可以在一台机器上登记多个工程，而 `maw board` 本身是**跨�
 
 判定必须放 Host 侧：只有那里同时看得到 maw 看板、会话头和 agent 的运行状态。`POST /dsh-maw/api/launch` 落库前会再判一次，所以别的标签页刚启动过时，重复点击会拿到 `409`，不会开两个会话。
 
-接口：`POST /dsh-maw/api/launch?project=<工程 id>`（同源校验），返回 `{ ok, sessionId, reason, error, launch }`。
+接口：`POST /dsh-maw/api/launch?project=<工程 id>`（同源校验），返回 `{ ok, sessionId, workspaceId, reason, error, launch }`；`workspaceId` 为空串说明会话没挂进工作区（会出现在「未分组」）。
 
 ### 自检 / 清理预览 / 一致性检查
 

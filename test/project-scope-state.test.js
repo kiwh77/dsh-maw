@@ -9,6 +9,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { realpathSync } from 'node:fs'
 
 import { apply, matchProjectByCwd, resolveSessionProject } from '../index.js'
 
@@ -38,6 +39,17 @@ test('matchProjectByCwd：不在任何工程里的目录返回 null', () => {
   // 前缀相同但不是子路径，不能误判为「在工程里」。
   assert.equal(matchProjectByCwd('/work/repository', PROJECTS), null)
   assert.equal(matchProjectByCwd('', PROJECTS), null)
+})
+
+test('matchProjectByCwd：符号链接写法与真实路径认成同一个工程', () => {
+  // 按工作区启动的会话，cwd 是 DSH 归一后的真实路径；maw 工程表里存的是
+  // 用户当初填的原始写法。两者只能靠 realpath 对齐（/tmp 在 macOS 上是
+  // /private/tmp 的符号链接）。
+  const canonical = realpathSync('/tmp')
+  assert.notEqual(canonical, '/tmp', '这条用例依赖一个真实的符号链接路径')
+  assert.equal(matchProjectByCwd(canonical, [{ id: 'p-tmp', name: 'tmp', path: '/tmp' }])?.id, 'p-tmp')
+  // 反向也一样：工程路径是真实路径、cwd 是符号链接写法。
+  assert.equal(matchProjectByCwd('/tmp', [{ id: 'p-tmp', name: 'tmp', path: canonical }])?.id, 'p-tmp')
 })
 
 test('resolveSessionProject：拿得到真实 cwd 时以它为准', async () => {
